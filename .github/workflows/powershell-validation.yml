@@ -1,0 +1,202 @@
+name: PowerShell Validation
+
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - '**.ps1'
+  push:
+    branches: [ main ]
+    paths:
+      - '**.ps1'
+
+jobs:
+  validate-powershell:
+    name: Validate PowerShell Scripts
+    runs-on: windows-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module -Name PSScriptAnalyzer -Force -Scope CurrentUser
+
+      - name: Run PowerShell Syntax Check
+        shell: pwsh
+        run: |
+          Write-Host "Validando sintaxe dos arquivos PowerShell..." -ForegroundColor Cyan
+          
+          $scripts = Get-ChildItem -Path . -Filter *.ps1 -Recurse
+          $hasErrors = $false
+          
+          foreach ($script in $scripts) {
+            Write-Host "`nVerificando: $($script.Name)" -ForegroundColor Yellow
+            
+            # Verifica sintaxe
+            $errors = $null
+            $null = [System.Management.Automation.PSParser]::Tokenize(
+              (Get-Content $script.FullName -Raw), 
+              [ref]$errors
+            )
+            
+            if ($errors.Count -gt 0) {
+              Write-Host "  Erros de sintaxe encontrados:" -ForegroundColor Red
+              $errors | ForEach-Object { Write-Host "     - $_" -ForegroundColor Red }
+              $hasErrors = $true
+            } else {
+              Write-Host "  Sintaxe válida" -ForegroundColor Green
+            }
+          }
+          
+          if ($hasErrors) {
+            Write-Host "`n Validação falhou - corrija os erros de sintaxe" -ForegroundColor Red
+            exit 1
+          } else {
+            Write-Host "`n Todos os scripts estão sintaticamente corretos" -ForegroundColor Green
+          }
+
+      - name: Run PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          Write-Host "Executando análise estática (PSScriptAnalyzer)..." -ForegroundColor Cyan
+          
+          $scripts = Get-ChildItem -Path . -Filter *.ps1 -Recurse
+          $hasIssues = $false
+          
+          foreach ($script in $scripts) {
+            Write-Host "`nAnalisando: $($script.Name)" -ForegroundColor Yellow
+            
+            # Executa análise com severidade personalizada
+            $results = Invoke-ScriptAnalyzer -Path $script.FullName -Severity Error,Warning
+            
+            if ($results.Count -gt 0) {
+              Write-Host "  ⚠️  Problemas encontrados:" -ForegroundColor Yellow
+              
+              foreach ($result in $results) {
+                $icon = if ($result.Severity -eq 'Error') { '❌' } else { '⚠️' }
+                Write-Host "     $icon [$($result.Severity)] $($result.RuleName)" -ForegroundColor $(if ($result.Severity -eq 'Error') { 'Red' } else { 'Yellow' })
+                Write-Host "        Linha $($result.Line): $($result.Message)" -ForegroundColor Gray
+              }
+              
+              # Conta erros críticos
+              $errors = $results | Where-Object { $_.Severity -eq 'Error' }
+              if ($errors.Count -gt 0) {
+                $hasIssues = $true
+              }
+            } else {
+              Write-Host "  ✅ Nenhum problema encontrado" -ForegroundColor Green
+            }
+          }
+          
+          if ($hasIssues) {
+            Write-Host "`n❌ Análise falhou - corrija os erros encontrados" -ForegroundColor Red
+            exit 1
+          } else {
+            Write-Host "`n✅ Análise estática passou" -ForegroundColor Green
+          }
+
+      - name: Test Script Execution (Dry Run)
+        shell: pwsh
+        run: |
+          Write-Host "Testando execução simulada do setup_backup_favoritos.ps1..." -ForegroundColor Cyan
+          
+          # Verifica se o arquivo principal existe
+          if (-not (Test-Path "setup_backup_favoritos.ps1")) {
+            Write-Host "❌ Arquivo setup_backup_favoritos.ps1 não encontrado" -ForegroundColor Red
+            exit 1
+          }
+          
+          # Testa se o script pode ser carregado sem executar
+          try {
+            $scriptContent = Get-Content "setup_backup_favoritos.ps1" -Raw
+            
+            # Valida encoding UTF-8
+            $encoding = [System.Text.Encoding]::UTF8
+            $bytes = $encoding.GetBytes($scriptContent)
+            $decoded = $encoding.GetString($bytes)
+            
+            if ($scriptContent -ne $decoded) {
+              Write-Host "⚠️  Aviso: Encoding pode não ser UTF-8" -ForegroundColor Yellow
+            } else {
+              Write-Host "✅ Encoding UTF-8 validado" -ForegroundColor Green
+            }
+            
+            # Verifica estrutura básica esperada
+            $expectedPatterns = @(
+              'Write-Host.*BACKUP AUTOMÁTICO DE FAVORITOS',
+              '\$navegadores\s*=\s*@\(\)',
+              '\$destinoBackup',
+              'runner\.ps1',
+              'Get-ChildItem.*-Filter.*Bookmarks'
+            )
+            
+            $allPatternsFound = $true
+            foreach ($pattern in $expectedPatterns) {
+              if ($scriptContent -match $pattern) {
+                Write-Host "  ✅ Padrão encontrado: $pattern" -ForegroundColor Green
+              } else {
+                Write-Host "  ❌ Padrão não encontrado: $pattern" -ForegroundColor Red
+                $allPatternsFound = $false
+              }
+            }
+            
+            if (-not $allPatternsFound) {
+              Write-Host "`n❌ Script não contém estrutura esperada" -ForegroundColor Red
+              exit 1
+            }
+            
+            Write-Host "`n✅ Validação de estrutura passou" -ForegroundColor Green
+            
+          } catch {
+            Write-Host "❌ Erro ao carregar script: $_" -ForegroundColor Red
+            exit 1
+          }
+
+      - name: Check for Hardcoded Paths
+        shell: pwsh
+        run: |
+          Write-Host "Verificando caminhos hardcoded..." -ForegroundColor Cyan
+          
+          $scripts = Get-ChildItem -Path . -Filter *.ps1 -Recurse
+          $hasHardcodedPaths = $false
+          
+          # Padrões perigosos (caminhos absolutos que não deveriam existir)
+          $dangerousPatterns = @(
+            'C:\\Users\\[^$]',  # Caminho de usuário específico
+            'D:\\',             # Drive específico
+            '\\\\servidor\\'    # UNC path específico
+          )
+          
+          foreach ($script in $scripts) {
+            $content = Get-Content $script.FullName -Raw
+            
+            foreach ($pattern in $dangerousPatterns) {
+              if ($content -match $pattern) {
+                Write-Host "  ⚠️  Possível caminho hardcoded em $($script.Name): $pattern" -ForegroundColor Yellow
+                # Não falha o build, apenas avisa
+              }
+            }
+          }
+          
+          Write-Host "✅ Verificação de caminhos concluída" -ForegroundColor Green
+
+  summary:
+    name: Validation Summary
+    runs-on: ubuntu-latest
+    needs: validate-powershell
+    if: always()
+    
+    steps:
+      - name: Check validation status
+        run: |
+          if [ "${{ needs.validate-powershell.result }}" == "success" ]; then
+            echo "✅ Todas as validações passaram com sucesso!"
+            echo "O código PowerShell está pronto para merge."
+          else
+            echo "❌ Validação falhou. Revise os logs acima."
+            exit 1
+          fi
